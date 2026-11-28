@@ -97,7 +97,7 @@ namespace noctalia::bar {
     };
     constexpr std::array<GestureBinding, 1> kWeather{{{Gesture::Left, "panel-toggle control-center weather"}}};
 
-    constexpr std::array<TypeDefaults, 24> kTypeDefaults{{
+    constexpr std::array<TypeDefaults, 25> kTypeDefaults{{
         {"battery", kBattery},
         {"bluetooth", kBluetooth},
         {"brightness", kBrightness},
@@ -118,6 +118,7 @@ namespace noctalia::bar {
         {"settings", kSettings},
         {"sysmon", kSysmon},
         {"taskbar", kTaskbar},
+        {"taskbar_plus", kTaskbar},
         {"theme_mode", kThemeMode},
         {"wallpaper", kWallpaper},
         {"weather", kWeather},
@@ -129,11 +130,13 @@ namespace noctalia::bar {
       GestureMask gestures;
     };
 
-    const std::array<TypeReserved, 4> kTypeReserved{{
+    const std::array<TypeReserved, 5> kTypeReserved{{
         // Left activates an individual workspace.
         {"workspaces", GestureMask{Gesture::Left}},
         // Left activates a task, middle closes it.
         {"taskbar", GestureMask{Gesture::Left, Gesture::Middle}},
+        // Left activates a task, middle launches a new instance.
+        {"taskbar_plus", GestureMask{Gesture::Left, Gesture::Middle}},
         // Left activates a tray item, right opens its menu.
         {"tray", GestureMask{Gesture::Left, Gesture::Right}},
         // Right opens the capture menu, a popup anchored to this widget.

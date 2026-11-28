@@ -57,6 +57,8 @@
 #include "shell/bar/widgets/spacer_widget_definition.h"
 #include "shell/bar/widgets/sysmon_widget.h"
 #include "shell/bar/widgets/sysmon_widget_definition.h"
+#include "shell/bar/widgets/taskbar_plus_widget.h"
+#include "shell/bar/widgets/taskbar_plus_widget_definition.h"
 #include "shell/bar/widgets/taskbar_widget.h"
 #include "shell/bar/widgets/taskbar_widget_definition.h"
 #include "shell/bar/widgets/test_widget.h"
@@ -321,6 +323,17 @@ std::unique_ptr<Widget> WidgetFactory::create(
                 context.contentScale, f.m_platform, f.m_configService, context.output,
                 taskbarWidgetDefinition().resolve(context.config, context.settingContext),
                 TaskbarWidgetContext{
+                    .barPosition = context.barPosition,
+                    .barName = context.barName,
+                    .widgetName = context.name,
+                }
+            );
+          }},
+      {"taskbar_plus", [](const WidgetFactory& f, const BuiltinWidgetContext& context) {
+            return createWidget<TaskbarPlusWidget>(
+                context.contentScale, f.m_platform, f.m_configService, context.output,
+                taskbarPlusWidgetDefinition().resolve(context.config, context.settingContext),
+                TaskbarPlusWidgetContext{
                     .barPosition = context.barPosition,
                     .barName = context.barName,
                     .widgetName = context.name,

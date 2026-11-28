@@ -27,6 +27,7 @@
 #include "shell/bar/widgets/settings_widget_definition.h"
 #include "shell/bar/widgets/spacer_widget_definition.h"
 #include "shell/bar/widgets/sysmon_widget_definition.h"
+#include "shell/bar/widgets/taskbar_plus_widget_definition.h"
 #include "shell/bar/widgets/taskbar_widget_definition.h"
 #include "shell/bar/widgets/test_widget_definition.h"
 #include "shell/bar/widgets/text_widget_definition.h"
@@ -221,6 +222,7 @@ int main() {
   TEST_CHECK(!networkPrecisionVisible(desktopSysmonSpecs));
 
   checkDefinition("taskbar", taskbarWidgetDefinition);
+  checkDefinition("taskbar_plus", taskbarPlusWidgetDefinition);
   WidgetConfig spacedTaskbar;
   spacedTaskbar.type = "taskbar";
   spacedTaskbar.settings["item_spacing"] = 3.0;
