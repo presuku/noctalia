@@ -25,6 +25,9 @@ class Flex;
 class InputArea;
 class Label;
 class TaskbarPlusWidgetTestAccess;
+class TaskbarWindowPreviewPopup;
+struct TaskbarWindowPreviewItem;
+struct ext_foreign_toplevel_handle_v1;
 struct wl_output;
 struct zwlr_foreign_toplevel_handle_v1;
 
@@ -76,6 +79,7 @@ struct TaskbarPlusWidgetOptions {
   ColorSpec emptyColor = colorSpecFromRole(ColorRole::Secondary);
   ColorSpec urgentColor = colorSpecFromRole(ColorRole::Error);
   bool showRunning = true;
+  bool showWindowPreview = true;
   bool showWindowTitle = false;
   int windowTitleMaxWidth = 100;
   int taskbarMaxWidth = 8192;
@@ -134,6 +138,7 @@ private:
     bool pinned = false;
     bool running = true;
     zwlr_foreign_toplevel_handle_v1* firstHandle = nullptr;
+    ext_foreign_toplevel_handle_v1* extHandle = nullptr;
     std::optional<WindowMinimizeState> minimizeState;
     std::size_t minimizedCount = 0;
   };
@@ -215,8 +220,13 @@ private:
       const std::vector<WorkspaceModel>& nextWorkspaces
   );
   void buildDesktopIconIndex();
+  ResolvedIcon resolveIconName(const std::string& name);
   ResolvedIcon
   resolveIcon(const std::string& appId, const std::string& iconNameOrPath, const std::string& customIconName = {});
+  void resolveTaskIcon(
+      TaskModel& task, const std::string& appId, const std::string& desktopIconName, const std::string& windowIconName,
+      const std::shared_ptr<const ToplevelIconPixels>& windowIconPixels
+  );
   void openTaskContextMenu(const TaskModel& task, InputArea& area, const std::vector<TaskRef>& members = {});
   void activateAdjacentWorkspace(int direction);
   void activateAdjacentTask(int direction);
@@ -258,6 +268,13 @@ private:
   static bool taskMatchesDesktopEntry(const TaskModel& task, const DesktopEntry& entry);
   void setEntryPinned(const DesktopEntry& entry, bool pinned);
   std::optional<DesktopEntry> desktopEntryForTask(const TaskModel& task) const;
+  void onTileHoverEnter(InputArea* area, TaskRef taskRef, const std::vector<TaskRef>& members);
+  void onTileHoverLeave(InputArea* area);
+  void togglePinnedWindowPreview(InputArea& area, TaskRef taskRef, const std::vector<TaskRef>& members);
+  void openWindowPreview(InputArea& area, TaskRef taskRef, const std::vector<TaskRef>& members);
+  void closeWindowPreview();
+  std::vector<TaskbarWindowPreviewItem>
+  buildPreviewItems(const TaskModel& task, const std::vector<TaskRef>& members) const;
 
   CompositorPlatform& m_platform;
   ConfigService& m_configService;
@@ -327,6 +344,17 @@ private:
   std::unordered_map<std::string, std::vector<ToplevelInfo>> m_pinnedWindowsByEntryId;
   std::unordered_map<std::string, std::string> m_appIconsByLower;
   std::unique_ptr<ContextMenuPopup> m_contextMenuPopup;
+  std::unique_ptr<TaskbarWindowPreviewPopup> m_previewPopup;
+  Timer m_previewHoverTimer;
+  Timer m_previewHideTimer;
+  InputArea* m_hoveredPreviewArea = nullptr;
+  TaskRef m_hoveredPreviewRef{};
+  std::vector<TaskRef> m_hoveredPreviewMembers;
+  InputArea* m_activePreviewArea = nullptr;
+  TaskRef m_activePreviewRef{};
+  std::vector<TaskRef> m_activePreviewMembers;
+  std::string m_activePreviewAppKey;
+  bool m_previewPinned = false;
   std::vector<zwlr_foreign_toplevel_handle_v1*> m_contextMenuHandles;
   zwlr_foreign_toplevel_handle_v1* m_contextMenuPrimaryHandle = nullptr;
   // KDE and Niri ext-foreign-toplevel tasks close through ToplevelInfo rather

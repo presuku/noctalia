@@ -847,6 +847,7 @@ _noctalia_sources = files(
   'src/shell/bar/widgets/taskbar_widget_definition.cpp',
   'src/shell/bar/widgets/taskbar_plus_widget.cpp',
   'src/shell/bar/widgets/taskbar_plus_widget_definition.cpp',
+  'src/shell/bar/widgets/taskbar_window_preview_popup.cpp',
   'src/shell/bar/widgets/test_widget.cpp',
   'src/shell/bar/widgets/test_widget_definition.cpp',
   'src/shell/bar/widgets/theme_mode_widget.cpp',

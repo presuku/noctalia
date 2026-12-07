@@ -5212,6 +5212,10 @@
           "description": "Keep the brightness widget visible when this monitor has no brightness control",
           "label": "Show When Unavailable"
         },
+        "show-window-preview": {
+          "description": "Show live window thumbnail previews when hovering over running apps",
+          "label": "Show Window Previews"
+        },
         "show-window-title": {
           "description": "Show the window title next to its icon (only on horizontal bars)",
           "label": "Show Window Title"

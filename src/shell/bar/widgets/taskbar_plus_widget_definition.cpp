@@ -112,6 +112,10 @@ const noctalia::bar::WidgetDefinition<TaskbarPlusWidgetOptions>& taskbarPlusWidg
                               })
                           ),
                       }),
+                      field<&Options::showWindowPreview>({
+                          .key = "show_window_preview",
+                          .presentation = presentation("taskbar.windows"),
+                      }),
                       field<&Options::showWindowTitle>({
                           .key = "show_window_title",
                           .presentation = presentation("taskbar.windows", matches("group_by_workspace", {"false"})),

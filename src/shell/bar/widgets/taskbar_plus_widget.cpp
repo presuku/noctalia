@@ -11,9 +11,12 @@
 #include "render/core/texture_manager.h"
 #include "render/scene/input_area.h"
 #include "shell/app_icon_colorization_settings.h"
+#include "shell/bar/widgets/taskbar_window_preview_popup.h"
 #include "shell/dock/pinned_apps.h"
 #include "shell/panel/panel_manager.h"
+#include "shell/panel/panel_surface_style.h"
 #include "shell/tooltip/tooltip_manager.h"
+#include "shell/wayland/foreign_toplevels.h"
 #include "shell/wayland/layer_shell.h"
 #include "shell/wayland/wayland_toplevels.h"
 #include "system/app_identity.h"
@@ -46,6 +49,8 @@
 namespace {
 
   constexpr auto kDragHoldDelay = std::chrono::milliseconds(300);
+  constexpr auto kPreviewShowDelay = std::chrono::milliseconds(250);
+  constexpr auto kPreviewHideDelay = std::chrono::milliseconds(200);
   // Lifts the dragged tile above the rest of the strip while it follows the pointer.
   constexpr std::int32_t kDragTileZIndex = 200;
 
@@ -299,7 +304,13 @@ void TaskbarPlusWidget::syncWorkspaceGroupingCapability() {
   }
 }
 
-TaskbarPlusWidget::~TaskbarPlusWidget() { m_aliveGuard.reset(); }
+TaskbarPlusWidget::~TaskbarPlusWidget() {
+  m_previewHoverTimer.stop();
+  m_previewHideTimer.stop();
+  closeWindowPreview();
+  m_previewPopup.reset();
+  m_aliveGuard.reset();
+}
 
 bool TaskbarPlusWidget::taskInWorkspaceGroup(const TaskModel& task, const WorkspaceModel& ws) {
   if (task.workspaceKey.empty()) {
@@ -332,6 +343,7 @@ ToplevelInfo TaskbarPlusWidget::toplevelInfoForTask(const TaskModel& task) {
       .appId = task.appId,
       .identifier = !task.exactWindowId.empty() ? task.exactWindowId : task.workspaceWindowId,
       .handle = !task.exactWindowId.empty() ? nullptr : task.firstHandle,
+      .extHandle = task.extHandle,
       .exactIdentity = !task.exactWindowId.empty(),
       .minimizeState = task.minimizeState,
   };
@@ -464,6 +476,7 @@ void TaskbarPlusWidget::beginDrag() {
   m_drag.pinnedCount = pinnedConfigIds().size();
   // The press that started this gesture has already shown the tile's tooltip; it would hang over
   // the strip for the whole drag.
+  closeWindowPreview();
   TooltipManager::instance().onHoverChange(nullptr, static_cast<zwlr_layer_surface_v1*>(nullptr), nullptr);
   requestDragLayout();
 }
@@ -793,6 +806,7 @@ void TaskbarPlusWidget::applyPinnedMerge(std::vector<TaskModel>& tasks) {
       tile.running = false;
       tile.active = false;
       tile.firstHandle = nullptr;
+      tile.extHandle = nullptr;
       tile.handleKey = 0;
       tile.instanceCount = 0;
       merged.push_back(std::move(tile));
@@ -824,6 +838,12 @@ void TaskbarPlusWidget::applyPinnedMerge(std::vector<TaskModel>& tasks) {
     }
     if (tile.startupWmClassLower.empty()) {
       tile.startupWmClassLower = entry.startupWmClassLower;
+    }
+    if (m_configService.config().shell.appIconSource == AppIconSource::DESKTOP) {
+      if (auto icon = resolveIconName(entry.icon); !icon.path.empty()) {
+        tile.icon = std::move(icon);
+        tile.iconPixels.reset();
+      }
     }
     if (tile.icon.path.empty()) {
       tile.icon = resolveIcon(entry.id, entry.icon);
@@ -933,6 +953,9 @@ void TaskbarPlusWidget::rebuild(Renderer& renderer) {
   if (m_taskStrip == nullptr) {
     return;
   }
+  m_hoveredPreviewArea = nullptr;
+  m_activePreviewArea = nullptr;
+  m_previewHoverTimer.stop();
   m_taskTiles.clear();
   m_taskTiles.reserve(m_tasks.size());
   // The strip's children are about to be destroyed; drop the gesture and its visuals so nothing
@@ -943,6 +966,39 @@ void TaskbarPlusWidget::rebuild(Renderer& renderer) {
   m_dragParked = false;
   clearChildren(m_taskStrip);
   buildTaskButtons(renderer);
+
+  if (m_previewPopup != nullptr && m_previewPopup->isOpen()) {
+    bool refreshed = false;
+    if ((m_previewPopup->pointerInside() || m_previewPinned) && !m_activePreviewAppKey.empty()) {
+      const bool hadGroupedMembers = !m_activePreviewMembers.empty();
+      std::vector<TaskRef> nextMembers;
+      std::optional<std::size_t> primaryIndex;
+      for (std::size_t i = 0; i < m_tasks.size(); ++i) {
+        const auto& task = m_tasks[i];
+        const std::string key = !task.desktopEntryId.empty() ? task.desktopEntryId : task.idLower;
+        if (task.running && key == m_activePreviewAppKey) {
+          if (!primaryIndex.has_value()) {
+            primaryIndex = i;
+          }
+          if (hadGroupedMembers) {
+            nextMembers.push_back(TaskRef{.index = i, .generation = m_taskGeneration});
+          } else {
+            break;
+          }
+        }
+      }
+      if (primaryIndex.has_value()) {
+        m_activePreviewRef = TaskRef{.index = *primaryIndex, .generation = m_taskGeneration};
+        m_activePreviewMembers = std::move(nextMembers);
+        auto items = buildPreviewItems(m_tasks[*primaryIndex], m_activePreviewMembers);
+        m_previewPopup->updateItems(std::move(items));
+        refreshed = true;
+      }
+    }
+    if (!refreshed) {
+      closeWindowPreview();
+    }
+  }
 }
 
 void TaskbarPlusWidget::clearChildren(Flex* flex) const {
@@ -1010,7 +1066,10 @@ void TaskbarPlusWidget::buildTaskButtons(Renderer& renderer) {
   const bool showWindowTitle = m_showWindowTitle && windowTitleWidth > minWindowTitleWidth;
   const float tileWidthWithTitle = tileSize + (showWindowTitle ? windowTitleWidth + windowTitleGap : 0.0F);
 
-  auto attachHover = [this](InputArea& area, float width, float height) {
+  auto attachHover = [this](
+                         InputArea& area, float width, float height, std::function<void()> onEnterExtra = {},
+                         std::function<void()> onLeaveExtra = {}
+                     ) {
     auto hoverBox = ui::box({
         .radius = resolvedBarCapsuleRadius(width, height),
         .width = width,
@@ -1022,7 +1081,11 @@ void TaskbarPlusWidget::buildTaskButtons(Renderer& renderer) {
     auto* hoverBoxPtr = static_cast<Box*>(area.addChild(std::move(hoverBox)));
 
     auto progress = std::make_shared<float>(0.0F);
-    area.setOnEnter([this, hoverBoxPtr, progress](const InputArea::PointerData&) {
+    area.setOnEnter([this, hoverBoxPtr, progress,
+                     onEnterExtra = std::move(onEnterExtra)](const InputArea::PointerData&) {
+      if (onEnterExtra) {
+        onEnterExtra();
+      }
       if (m_animations == nullptr) {
         return;
       }
@@ -1042,7 +1105,10 @@ void TaskbarPlusWidget::buildTaskButtons(Renderer& renderer) {
       );
       requestFrameTick();
     });
-    area.setOnLeave([this, hoverBoxPtr, progress] {
+    area.setOnLeave([this, hoverBoxPtr, progress, onLeaveExtra = std::move(onLeaveExtra)] {
+      if (onLeaveExtra) {
+        onLeaveExtra();
+      }
       if (m_animations == nullptr) {
         return;
       }
@@ -1216,12 +1282,19 @@ void TaskbarPlusWidget::buildTaskButtons(Renderer& renderer) {
 
         if (current->pinned) {
           if (data.button == BTN_MIDDLE) {
-            if (current->running) {
-              launchDesktopEntry(*current);
-            }
+            closeWindowPreview();
+            launchDesktopEntry(*current);
             return;
           }
           if (data.button == BTN_LEFT) {
+            if (m_configOptions.showWindowPreview
+                && current->running
+                && areaPtr != nullptr
+                && buildPreviewItems(*current, cycleCandidates).size() > 1) {
+              togglePinnedWindowPreview(*areaPtr, taskRef, cycleCandidates);
+              return;
+            }
+            closeWindowPreview();
             activateOrLaunchPinned(*current);
             return;
           }
@@ -1244,6 +1317,14 @@ void TaskbarPlusWidget::buildTaskButtons(Renderer& renderer) {
           return;
         }
         if (data.button == BTN_LEFT) {
+          if (m_configOptions.showWindowPreview
+              && current->running
+              && areaPtr != nullptr
+              && buildPreviewItems(*current, cycleCandidates).size() > 1) {
+            togglePinnedWindowPreview(*areaPtr, taskRef, cycleCandidates);
+            return;
+          }
+          closeWindowPreview();
           if (!cycleCandidates.empty()) {
             std::size_t& cursor = m_groupedAppCycleCursor[cycleKey];
             if (cursor >= cycleCandidates.size()) {
@@ -1352,7 +1433,7 @@ void TaskbarPlusWidget::buildTaskButtons(Renderer& renderer) {
     const float minusHeight = std::min(markerHeight, std::round(2.0F * m_contentScale));
     auto minimizeIndicator = ui::box({
         .fill = colorSpecFromRole(ColorRole::Surface),
-        .border = colorSpecFromRole(ColorRole::Secondary),
+        .border = colorSpecFromRole(ColorRole::Tertiary),
         .borderWidth = m_contentScale,
         .radius = markerHeight * 0.5F,
         .width = markerWidth,
@@ -1453,6 +1534,9 @@ void TaskbarPlusWidget::buildTaskButtons(Renderer& renderer) {
       if (current == nullptr) {
         return TooltipContent{std::monostate{}};
       }
+      if (m_configOptions.showWindowPreview && current->running) {
+        return TooltipContent{std::monostate{}};
+      }
       std::size_t minimized = current->minimizedCount;
       if (!tooltipCandidates.empty()) {
         minimized = 0;
@@ -1474,7 +1558,12 @@ void TaskbarPlusWidget::buildTaskButtons(Renderer& renderer) {
         .activeIndicator = indicatorPtr,
         .minimizeIndicator = minimizeIndicatorPtr,
     });
-    attachHover(*area, tileWidthWithTitle, tileSize);
+    auto* tileAreaPtr = area.get();
+    attachHover(
+        *area, tileWidthWithTitle, tileSize,
+        [this, tileAreaPtr, taskRef, tooltipCandidates] { onTileHoverEnter(tileAreaPtr, taskRef, tooltipCandidates); },
+        [this, tileAreaPtr] { onTileHoverLeave(tileAreaPtr); }
+    );
     return area;
   };
 
@@ -2092,14 +2181,14 @@ void TaskbarPlusWidget::updateModels() {
       task.displayName = run.entry.name;
       task.active = activeHandle != nullptr && activeHandle == window.handle;
       task.firstHandle = window.handle;
+      task.extHandle = window.extHandle;
       if (window.exactIdentity && !window.identifier.empty()) {
         task.workspaceWindowId = window.identifier;
         task.exactWindowId = window.identifier;
       } else if (!window.exactIdentity && !window.identifier.empty()) {
         task.workspaceWindowId = window.identifier;
       }
-      task.icon = resolveIcon(run.runningAppId, run.entry.icon, window.iconName);
-      task.iconPixels = window.iconPixels;
+      resolveTaskIcon(task, run.runningAppId, run.entry.icon, window.iconName, window.iconPixels);
       task.workspaceKey = {};
       nextTasks.push_back(std::move(task));
     }
@@ -2122,12 +2211,12 @@ void TaskbarPlusWidget::updateModels() {
     task.title = window.title;
     task.active = activeHandle != nullptr && activeHandle == window.handle;
     task.firstHandle = window.handle;
+    task.extHandle = window.extHandle;
     if (window.exactIdentity && !window.identifier.empty()) {
       task.workspaceWindowId = window.identifier;
       task.exactWindowId = window.identifier;
     }
-    task.icon = resolveIcon({}, {}, window.iconName);
-    task.iconPixels = window.iconPixels;
+    resolveTaskIcon(task, {}, {}, window.iconName, window.iconPixels);
     nextTasks.push_back(std::move(task));
   }
 
@@ -2166,8 +2255,7 @@ void TaskbarPlusWidget::updateModels() {
       task.title = assignment.title;
       task.workspaceWindowId = assignment.windowId;
       task.workspaceKey = assignment.workspaceKey;
-      task.icon = resolveIcon(assignment.appId, {}, assignment.iconName);
-      task.iconPixels = assignment.iconPixels;
+      resolveTaskIcon(task, assignment.appId, {}, assignment.iconName, assignment.iconPixels);
       if (const auto entry = app_identity::findDesktopEntry(assignment.appId, desktopEntries()); entry.has_value()) {
         task.displayName = entry->name;
       }
@@ -2354,8 +2442,7 @@ void TaskbarPlusWidget::updateModels() {
           task.nameLower = task.idLower;
           task.appIdLower = task.idLower;
           task.title = assignment.title;
-          task.icon = resolveIcon(task.appId, {}, assignment.iconName);
-          task.iconPixels = assignment.iconPixels;
+          resolveTaskIcon(task, task.appId, {}, assignment.iconName, assignment.iconPixels);
           task.workspaceKey = assignment.workspaceKey;
           task.workspaceWindowId = assignment.windowId;
           task.workspaceOrder = i;
@@ -2812,8 +2899,7 @@ void TaskbarPlusWidget::updateModels() {
         task.nameLower = task.idLower;
         task.appIdLower = task.idLower;
         task.title = assignment.title;
-        task.icon = resolveIcon(task.appId, {}, assignment.iconName);
-        task.iconPixels = assignment.iconPixels;
+        resolveTaskIcon(task, task.appId, {}, assignment.iconName, assignment.iconPixels);
         task.workspaceKey = assignment.workspaceKey;
         task.workspaceWindowId = assignment.windowId;
         task.workspaceOrder = i;
@@ -2859,8 +2945,7 @@ void TaskbarPlusWidget::updateModels() {
         task.handleKey = handleKey;
         task.order = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) + i;
         task.title = assignment.title;
-        task.icon = resolveIcon({}, {}, assignment.iconName);
-        task.iconPixels = assignment.iconPixels;
+        resolveTaskIcon(task, {}, {}, assignment.iconName, assignment.iconPixels);
         task.workspaceKey = assignment.workspaceKey;
         task.workspaceWindowId = assignment.windowId;
         if (m_platform.hasExactWindowIdentity()) {
@@ -3101,20 +3186,492 @@ void TaskbarPlusWidget::updateModels() {
 }
 
 bool TaskbarPlusWidget::onPointerEvent(const PointerEvent& event) {
-  if (m_contextMenuPopup == nullptr || !m_contextMenuPopup->isOpen()) {
-    return false;
+  if (m_contextMenuPopup != nullptr && m_contextMenuPopup->isOpen()) {
+    const bool consumed = m_contextMenuPopup->onPointerEvent(event);
+    if (!consumed && event.type == PointerEvent::Type::Button && event.pressed) {
+      m_contextMenuPopup->close();
+      return true;
+    }
+    return consumed;
   }
-  const bool consumed = m_contextMenuPopup->onPointerEvent(event);
-  if (!consumed && event.type == PointerEvent::Type::Button && event.pressed) {
-    m_contextMenuPopup->close();
+  if (m_previewPopup != nullptr && m_previewPopup->isOpen() && m_previewPopup->onPointerEvent(event)) {
     return true;
   }
-  return consumed;
+  return false;
+}
+
+void TaskbarPlusWidget::onTileHoverEnter(InputArea* area, TaskRef taskRef, const std::vector<TaskRef>& members) {
+  if (!m_configOptions.showWindowPreview || area == nullptr || m_drag.active || m_drag.armed) {
+    return;
+  }
+  if (m_contextMenuPopup != nullptr && m_contextMenuPopup->isOpen()) {
+    return;
+  }
+
+  m_previewHideTimer.stop();
+  m_hoveredPreviewArea = area;
+  m_hoveredPreviewRef = taskRef;
+  m_hoveredPreviewMembers = members;
+
+  // Keep a click-pinned preview open even when the pointer hovers other taskbar tiles.
+  if (m_previewPinned && m_previewPopup != nullptr && m_previewPopup->isOpen() && !m_previewPopup->isClosing()) {
+    return;
+  }
+
+  const TaskModel* task = resolveTask(m_tasks, taskRef, m_taskGeneration);
+  if (task == nullptr || !task->running) {
+    m_previewHoverTimer.stop();
+    closeWindowPreview();
+    return;
+  }
+
+  if (m_previewPopup != nullptr && m_previewPopup->isOpen()) {
+    if (!m_previewPopup->isClosing() && m_activePreviewArea == area) {
+      return;
+    }
+    m_previewHoverTimer.stop();
+    openWindowPreview(*area, taskRef, members);
+    return;
+  }
+
+  const std::weak_ptr<void> alive = m_aliveGuard;
+  m_previewHoverTimer.start(kPreviewShowDelay, [this, alive, area, taskRef, members] {
+    if (alive.expired() || m_hoveredPreviewArea != area || m_drag.active || m_drag.armed) {
+      return;
+    }
+    if (m_contextMenuPopup != nullptr && m_contextMenuPopup->isOpen()) {
+      return;
+    }
+    openWindowPreview(*area, taskRef, members);
+  });
+}
+
+void TaskbarPlusWidget::onTileHoverLeave(InputArea* area) {
+  if (m_hoveredPreviewArea == area) {
+    m_hoveredPreviewArea = nullptr;
+    m_previewHoverTimer.stop();
+  }
+  if (m_previewPinned) {
+    return;
+  }
+  if (m_previewPopup != nullptr && m_previewPopup->isOpen() && !m_previewPopup->pointerInside()) {
+    const std::weak_ptr<void> alive = m_aliveGuard;
+    m_previewHideTimer.start(kPreviewHideDelay, [this, alive] {
+      if (alive.expired() || m_previewPinned) {
+        return;
+      }
+      if (m_hoveredPreviewArea == nullptr
+          && m_previewPopup != nullptr
+          && m_previewPopup->isOpen()
+          && !m_previewPopup->pointerInside()) {
+        m_activePreviewArea = nullptr;
+        m_activePreviewAppKey.clear();
+        m_previewPopup->closeAnimated();
+      }
+    });
+  }
+}
+
+void TaskbarPlusWidget::togglePinnedWindowPreview(
+    InputArea& area, TaskRef taskRef, const std::vector<TaskRef>& members
+) {
+  const TaskModel* task = resolveTask(m_tasks, taskRef, m_taskGeneration);
+  if (task == nullptr || !task->running) {
+    return;
+  }
+  const std::string tileAppKey = !task->desktopEntryId.empty() ? task->desktopEntryId : task->idLower;
+  const bool popupVisible = m_previewPopup != nullptr && m_previewPopup->isOpen() && !m_previewPopup->isClosing();
+  const bool sameTile =
+      popupVisible && (m_activePreviewArea == &area || (!tileAppKey.empty() && tileAppKey == m_activePreviewAppKey));
+
+  if (m_previewPinned && sameTile) {
+    m_previewPinned = false;
+    m_previewHoverTimer.stop();
+    m_previewHideTimer.stop();
+    m_activePreviewArea = nullptr;
+    m_activePreviewAppKey.clear();
+    m_previewPopup->closeAnimated();
+    return;
+  }
+
+  m_previewHoverTimer.stop();
+  m_previewHideTimer.stop();
+  if (sameTile) {
+    m_previewPinned = true;
+    m_activePreviewArea = &area;
+    return;
+  }
+  openWindowPreview(area, taskRef, members);
+  if (m_previewPopup != nullptr && m_previewPopup->isOpen()) {
+    m_previewPinned = true;
+  }
+}
+
+void TaskbarPlusWidget::closeWindowPreview() {
+  m_previewPinned = false;
+  m_previewHoverTimer.stop();
+  m_previewHideTimer.stop();
+  m_activePreviewArea = nullptr;
+  m_activePreviewAppKey.clear();
+  if (m_previewPopup != nullptr && m_previewPopup->isOpen()) {
+    m_previewPopup->close();
+  }
+}
+
+std::vector<TaskbarWindowPreviewItem>
+TaskbarPlusWidget::buildPreviewItems(const TaskModel& task, const std::vector<TaskRef>& members) const {
+  std::vector<ToplevelInfo> windows;
+  if (!members.empty()) {
+    windows.reserve(members.size());
+    for (const TaskRef memberRef : members) {
+      if (const TaskModel* member = resolveTask(m_tasks, memberRef, m_taskGeneration);
+          member != nullptr && member->running) {
+        windows.push_back(toplevelInfoForTask(*member));
+      }
+    }
+  } else if (task.pinned && task.running) {
+    if (m_onlyActiveWorkspace) {
+      if (const auto it = m_pinnedWindowsByEntryId.find(task.desktopEntryId); it != m_pinnedWindowsByEntryId.end()) {
+        windows = it->second;
+      }
+    } else {
+      windows = m_platform.enrichedWindowsForApp(task.idLower, task.startupWmClassLower, toplevelOutputFilter());
+      if (windows.empty() && !task.appIdLower.empty() && task.appIdLower != task.idLower) {
+        windows = m_platform.enrichedWindowsForApp(task.appIdLower, task.startupWmClassLower, toplevelOutputFilter());
+      }
+    }
+    if (windows.empty()) {
+      windows.push_back(toplevelInfoForTask(task));
+    }
+  } else if (task.running) {
+    windows.push_back(toplevelInfoForTask(task));
+  }
+
+  auto isLiveExtHandle = [this](const ext_foreign_toplevel_handle_v1* handle) -> bool {
+    if (handle == nullptr) {
+      return false;
+    }
+    bool live = false;
+    m_platform.foreignToplevels().visitExtToplevelHandles([&](ext_foreign_toplevel_handle_v1* candidate) {
+      live |= (candidate == handle);
+    });
+    return live;
+  };
+  std::unordered_set<ext_foreign_toplevel_handle_v1*> usedExtHandles;
+  auto resolveExtCaptureHandle = [this, &isLiveExtHandle, &usedExtHandles](const ToplevelInfo& info) -> std::uintptr_t {
+    if (info.extHandle != nullptr && isLiveExtHandle(info.extHandle)) {
+      usedExtHandles.insert(info.extHandle);
+      return reinterpret_cast<std::uintptr_t>(info.extHandle);
+    }
+    if (!info.identifier.empty()) {
+      ext_foreign_toplevel_handle_v1* byId = m_platform.extHandleForCompositorWindowId(info.identifier);
+      if (byId == nullptr) {
+        if (auto* direct = m_platform.foreignToplevels().extHandleForIdentifier(info.identifier);
+            isLiveExtHandle(direct)) {
+          byId = direct;
+        }
+      }
+      if (byId != nullptr) {
+        usedExtHandles.insert(byId);
+        return reinterpret_cast<std::uintptr_t>(byId);
+      }
+    }
+    const std::string idLower = StringUtils::toLower(info.appId);
+    const auto extWindows = m_platform.foreignToplevels().extWindowsForApp(idLower, idLower);
+    for (const auto& ext : extWindows) {
+      if (ext.extHandle == nullptr || usedExtHandles.contains(ext.extHandle)) {
+        continue;
+      }
+      if (!info.title.empty() && ext.title != info.title) {
+        continue;
+      }
+      usedExtHandles.insert(ext.extHandle);
+      return reinterpret_cast<std::uintptr_t>(ext.extHandle);
+    }
+    for (const auto& ext : extWindows) {
+      if (ext.extHandle != nullptr && !usedExtHandles.contains(ext.extHandle)) {
+        usedExtHandles.insert(ext.extHandle);
+        return reinterpret_cast<std::uintptr_t>(ext.extHandle);
+      }
+    }
+    return 0;
+  };
+
+  auto isWindowActive = [this, &task, &members](const ToplevelInfo& info) -> bool {
+    if (info.minimizeState.has_value() && info.minimizeState->minimized) {
+      return false;
+    }
+    if (members.empty() && !task.pinned) {
+      return task.active;
+    }
+    return std::ranges::any_of(m_tasks, [&](const TaskModel& candidate) {
+      if (!candidate.running || !candidate.active) {
+        return false;
+      }
+      if (!info.identifier.empty() && !candidate.exactWindowId.empty() && candidate.exactWindowId == info.identifier) {
+        return true;
+      }
+      return info.handle != nullptr && candidate.firstHandle == info.handle;
+    });
+  };
+
+  std::vector<TaskbarWindowPreviewItem> items;
+  items.reserve(windows.size());
+  for (const auto& info : windows) {
+    TaskbarWindowPreviewItem item;
+    item.info = info;
+    item.title = !info.title.empty() ? info.title : displayTitle(task);
+    item.appLabel = !task.displayName.empty() ? task.displayName : (!info.appId.empty() ? info.appId : task.appId);
+    const bool preferDesktopIcon = m_configService.config().shell.appIconSource == AppIconSource::DESKTOP;
+    item.iconPath = task.icon.path;
+    item.iconPixels = (preferDesktopIcon && !item.iconPath.empty())
+        ? nullptr
+        : (info.iconPixels != nullptr ? info.iconPixels : task.iconPixels);
+    item.captureHandle = resolveExtCaptureHandle(info);
+    item.minimized = info.minimizeState.has_value() && info.minimizeState->minimized;
+    item.active = isWindowActive(info);
+    if (info.exactIdentity && !info.identifier.empty()) {
+      item.key = info.identifier;
+    } else if (info.handle != nullptr) {
+      item.key = std::format("wlr:{:x}", reinterpret_cast<std::uintptr_t>(info.handle));
+    } else if (item.captureHandle != 0) {
+      item.key = std::format("ext:{:x}", item.captureHandle);
+    } else if (!info.identifier.empty()) {
+      item.key = std::format("id:{}:{}", info.identifier, items.size());
+    } else {
+      item.key = std::format("idx:{}:{}", items.size(), item.title);
+    }
+    items.push_back(std::move(item));
+  }
+  return items;
+}
+
+void TaskbarPlusWidget::openWindowPreview(InputArea& area, TaskRef taskRef, const std::vector<TaskRef>& members) {
+  auto* renderContext = PanelManager::instance().renderContext();
+  if (renderContext == nullptr) {
+    return;
+  }
+  const TaskModel* task = resolveTask(m_tasks, taskRef, m_taskGeneration);
+  if (task == nullptr || !task->running) {
+    return;
+  }
+
+  wl_surface* pointerSurface = m_platform.lastPointerSurface();
+  auto* layerSurface = m_platform.layerSurfaceFor(pointerSurface);
+  if (layerSurface == nullptr) {
+    return;
+  }
+
+  auto items = buildPreviewItems(*task, members);
+  if (items.empty()) {
+    return;
+  }
+
+  TooltipManager::instance().onHoverChange(nullptr, static_cast<zwlr_layer_surface_v1*>(nullptr), nullptr);
+
+  if (m_previewPopup == nullptr) {
+    m_previewPopup = std::make_unique<TaskbarWindowPreviewPopup>(m_platform.wayland(), *renderContext, m_platform);
+  }
+  m_previewPopup->setShadowConfig(m_configService.config().shell.shadow);
+  m_previewPopup->setAppIconColorizeTint(
+      effectiveShellAppIconColorizationTint(m_configService.config().shell, m_configOptions.colorizeIcons)
+  );
+
+  const std::weak_ptr<void> alive = m_aliveGuard;
+  m_previewPopup->setOnActivate([this, alive](const ToplevelInfo& info) {
+    if (alive.expired()) {
+      return;
+    }
+    m_previewPinned = false;
+    m_activePreviewArea = nullptr;
+    m_activePreviewAppKey.clear();
+    m_platform.activateToplevelInfo(info);
+  });
+  m_previewPopup->setOnClose([this, alive](const ToplevelInfo& info) {
+    if (alive.expired()) {
+      return;
+    }
+    m_platform.closeToplevelInfo(info);
+  });
+  m_previewPopup->setOnDismissed([this, alive] {
+    if (alive.expired()) {
+      return;
+    }
+    m_previewPinned = false;
+    m_activePreviewArea = nullptr;
+    m_activePreviewAppKey.clear();
+  });
+  m_previewPopup->setOnPointerEnter([this, alive] {
+    if (!alive.expired()) {
+      m_previewHideTimer.stop();
+    }
+  });
+  m_previewPopup->setOnPointerLeave([this, alive] {
+    if (alive.expired() || m_previewPinned) {
+      return;
+    }
+    m_previewHideTimer.start(kPreviewHideDelay, [this, alive] {
+      if (alive.expired() || m_previewPinned) {
+        return;
+      }
+      if (m_hoveredPreviewArea == nullptr
+          && m_previewPopup != nullptr
+          && m_previewPopup->isOpen()
+          && !m_previewPopup->pointerInside()) {
+        m_activePreviewArea = nullptr;
+        m_activePreviewAppKey.clear();
+        m_previewPopup->closeAnimated();
+      }
+    });
+  });
+
+  float absX = 0.0F;
+  float absY = 0.0F;
+  Node::absolutePosition(&area, absX, absY);
+
+  // Locate the bar's contentClip node (sceneRoot -> slideRoot -> contentClip), whose bounds
+  // match the visible bar body (accounting for user-configured thickness, shadow bleed, and
+  // concave bulges) so the preview popup attaches flush against the bar edge with no gap.
+  std::vector<const Node*> ancestors;
+  for (const Node* node = &area; node != nullptr; node = node->parent()) {
+    ancestors.push_back(node);
+  }
+  const Node* barBodyNode = ancestors.size() >= 3 ? ancestors[ancestors.size() - 3] : ancestors.back();
+  float barBodyX = 0.0F;
+  float barBodyY = 0.0F;
+  Node::absolutePosition(barBodyNode, barBodyX, barBodyY);
+  const float barBodyW = std::max(1.0F, barBodyNode->width());
+  const float barBodyH = std::max(1.0F, barBodyNode->height());
+
+  float anchorX = absX;
+  float anchorY = absY;
+  float anchorW = std::max(1.0F, area.width());
+  float anchorH = std::max(1.0F, area.height());
+  TaskbarWindowPreviewPlacement placement{};
+  if (m_barPosition == "top") {
+    anchorY = barBodyY;
+    anchorH = barBodyH;
+    placement = TaskbarWindowPreviewPlacement{
+        .anchor = XDG_POSITIONER_ANCHOR_BOTTOM,
+        .gravity = XDG_POSITIONER_GRAVITY_BOTTOM,
+        .offsetX = 0,
+        .offsetY = 0,
+        .chromeAttachment = {
+            .horizontal = popup_chrome::HorizontalAttachment::Center,
+            .vertical = popup_chrome::VerticalAttachment::Top,
+        },
+    };
+  } else if (m_barPosition == "bottom") {
+    anchorY = barBodyY;
+    anchorH = barBodyH;
+    placement = TaskbarWindowPreviewPlacement{
+        .anchor = XDG_POSITIONER_ANCHOR_TOP,
+        .gravity = XDG_POSITIONER_GRAVITY_TOP,
+        .offsetX = 0,
+        .offsetY = 0,
+        .chromeAttachment = {
+            .horizontal = popup_chrome::HorizontalAttachment::Center,
+            .vertical = popup_chrome::VerticalAttachment::Bottom,
+        },
+    };
+  } else if (m_barPosition == "left") {
+    anchorX = barBodyX;
+    anchorW = barBodyW;
+    placement = TaskbarWindowPreviewPlacement{
+        .anchor = XDG_POSITIONER_ANCHOR_RIGHT,
+        .gravity = XDG_POSITIONER_GRAVITY_RIGHT,
+        .offsetX = 0,
+        .offsetY = 0,
+        .chromeAttachment = {
+            .horizontal = popup_chrome::HorizontalAttachment::Left,
+            .vertical = popup_chrome::VerticalAttachment::Center,
+        },
+    };
+  } else if (m_barPosition == "right") {
+    anchorX = barBodyX;
+    anchorW = barBodyW;
+    placement = TaskbarWindowPreviewPlacement{
+        .anchor = XDG_POSITIONER_ANCHOR_LEFT,
+        .gravity = XDG_POSITIONER_GRAVITY_LEFT,
+        .offsetX = 0,
+        .offsetY = 0,
+        .chromeAttachment = {
+            .horizontal = popup_chrome::HorizontalAttachment::Right,
+            .vertical = popup_chrome::VerticalAttachment::Center,
+        },
+    };
+  }
+
+  BarConfig resolvedBar{};
+  const auto& bars = m_configService.config().bars;
+  const WaylandOutput* wlOut = m_platform.findOutputByWl(m_output);
+  if (const auto barIt = std::ranges::find_if(bars, [&](const BarConfig& b) { return b.name == m_barName; });
+      barIt != bars.end()) {
+    resolvedBar = wlOut != nullptr ? ConfigService::resolveForOutput(*barIt, *wlOut) : *barIt;
+  } else if (!bars.empty()) {
+    resolvedBar = wlOut != nullptr ? ConfigService::resolveForOutput(bars.front(), *wlOut) : bars.front();
+  }
+  const float backgroundOpacity = std::clamp(resolvedBar.backgroundOpacity, 0.0F, 1.0F);
+  const float cardOpacity = shell::panel_surface::cardOpacity(&m_configService, backgroundOpacity);
+  const bool panelShadow = m_configService.config().shell.panel.shadow;
+  const bool contactShadow = resolvedBar.contactShadow;
+
+  float maxExtent = 0.0F;
+  if (wlOut != nullptr) {
+    const auto outExtent =
+        static_cast<float>(m_vertical ? wlOut->effectiveLogicalHeight() : wlOut->effectiveLogicalWidth());
+    if (outExtent > 0.0F) {
+      maxExtent = std::max(260.0F * m_contentScale, outExtent - (32.0F * m_contentScale));
+    }
+  }
+
+  const bool barIsVertical = (m_barPosition == "left" || m_barPosition == "right");
+  const float tileCenterMain = barIsVertical ? (absY + (area.height() * 0.5F)) : (absX + (area.width() * 0.5F));
+  const float barMainStart = barIsVertical ? barBodyY : barBodyX;
+  const float barMainEnd = barIsVertical ? (barBodyY + barBodyH) : (barBodyX + barBodyW);
+  const float barMainStartClearance = std::max(0.0F, tileCenterMain - barMainStart);
+  const float barMainEndClearance = std::max(0.0F, barMainEnd - tileCenterMain);
+
+  m_activePreviewArea = &area;
+  m_activePreviewRef = taskRef;
+  m_activePreviewMembers = members;
+  m_activePreviewAppKey = !task->desktopEntryId.empty() ? task->desktopEntryId : task->idLower;
+
+  m_previewPopup->open(
+      TaskbarWindowPreviewRequest{
+          .items = std::move(items),
+          .barPosition = m_barPosition,
+          .vertical = m_vertical,
+          .contentScale = m_contentScale,
+          .backgroundOpacity = backgroundOpacity,
+          .cardOpacity = cardOpacity,
+          .panelShadow = panelShadow,
+          .contactShadow = contactShadow,
+          .maxExtent = maxExtent,
+          .barMainStartClearance = barMainStartClearance,
+          .barMainEndClearance = barMainEndClearance,
+          .anchor =
+              PopupAnchorRect{
+                  .x = static_cast<std::int32_t>(std::round(anchorX)),
+                  .y = static_cast<std::int32_t>(std::round(anchorY)),
+                  .width = static_cast<std::int32_t>(std::round(anchorW)),
+                  .height = static_cast<std::int32_t>(std::round(anchorH)),
+              },
+          .parent =
+              PopupSurfaceParent{
+                  .attach = LayerShell::popupAttach(layerSurface),
+                  .output = m_output,
+              },
+          .placement = placement,
+          .parentSurface = pointerSurface,
+      }
+  );
 }
 
 void TaskbarPlusWidget::openTaskContextMenu(
     const TaskModel& task, InputArea& area, const std::vector<TaskRef>& members
 ) {
+  closeWindowPreview();
   auto* renderContext = PanelManager::instance().renderContext();
   if (renderContext == nullptr) {
     return;
@@ -3541,6 +4098,7 @@ TaskbarPlusWidget::ModelComparison TaskbarPlusWidget::compareModels(
         || nextTasks[i].icon != previousTasks[i].icon
         || !iconPixelsEqual(nextTasks[i].iconPixels, previousTasks[i].iconPixels)
         || nextTasks[i].firstHandle != previousTasks[i].firstHandle
+        || nextTasks[i].extHandle != previousTasks[i].extHandle
         || (groupByWorkspace
             && (activeChanged
                 || minimizeStateChanged
@@ -3599,22 +4157,21 @@ void TaskbarPlusWidget::buildDesktopIconIndex() {
   m_desktopEntriesVersion = desktopEntriesVersion();
 }
 
+ResolvedIcon TaskbarPlusWidget::resolveIconName(const std::string& name) {
+  if (name.empty()) {
+    return {};
+  }
+  const int iconTargetSize =
+      std::max(1, static_cast<int>(std::round(Style::baseGlyphSize * m_configOptions.iconScale * m_contentScale)));
+  if (m_configOptions.preferSymbolicIcons) {
+    return m_iconResolver.resolveSymbolicPreferred(name, iconTargetSize);
+  }
+  return ResolvedIcon{.path = m_iconResolver.resolve(name, iconTargetSize)};
+}
+
 ResolvedIcon TaskbarPlusWidget::resolveIcon(
     const std::string& appId, const std::string& iconNameOrPath, const std::string& customIconName
 ) {
-  const int iconTargetSize =
-      std::max(1, static_cast<int>(std::round(Style::baseGlyphSize * m_configOptions.iconScale * m_contentScale)));
-
-  auto resolveIconName = [this, iconTargetSize](const std::string& name) -> ResolvedIcon {
-    if (name.empty()) {
-      return {};
-    }
-    if (m_configOptions.preferSymbolicIcons) {
-      return m_iconResolver.resolveSymbolicPreferred(name, iconTargetSize);
-    }
-    return ResolvedIcon{.path = m_iconResolver.resolve(name, iconTargetSize)};
-  };
-
   if (!customIconName.empty()) {
     if (ResolvedIcon custom = resolveIconName(customIconName); !custom.path.empty()) {
       return custom;
@@ -3653,6 +4210,27 @@ ResolvedIcon TaskbarPlusWidget::resolveIcon(
     }
   }
   return resolveIconName("application-x-executable");
+}
+
+void TaskbarPlusWidget::resolveTaskIcon(
+    TaskModel& task, const std::string& appId, const std::string& desktopIconName, const std::string& windowIconName,
+    const std::shared_ptr<const ToplevelIconPixels>& windowIconPixels
+) {
+  if (m_configService.config().shell.appIconSource == AppIconSource::DESKTOP) {
+    std::string name = desktopIconName;
+    if (name.empty() && !appId.empty()) {
+      if (const auto entry = app_identity::findDesktopEntry(appId, desktopEntries())) {
+        name = entry->icon;
+      }
+    }
+    if (auto icon = resolveIconName(name); !icon.path.empty()) {
+      task.icon = std::move(icon);
+      task.iconPixels.reset();
+      return;
+    }
+  }
+  task.icon = resolveIcon(appId, desktopIconName, windowIconName);
+  task.iconPixels = windowIconPixels;
 }
 
 bool TaskbarPlusWidget::activeWorkspaceIndex(std::size_t& index) const {
